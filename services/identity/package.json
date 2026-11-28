@@ -1,0 +1,24 @@
+{
+  "name": "@skillpass/identity",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/main.js",
+    "db:generate": "drizzle-kit generate"
+  },
+  "dependencies": {
+    "@skillpass/common": "1.0.0",
+    "bcryptjs": "^2.4.3",
+    "drizzle-orm": "^0.45.0",
+    "express": "^4.21.2",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@types/express": "^4.17.21",
+    "drizzle-kit": "^0.31.0"
+  }
+}
