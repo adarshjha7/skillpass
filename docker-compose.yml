@@ -1,0 +1,233 @@
+name: skillpass
+
+# SkillPass — whole system, one command:  docker compose up -d --build
+# Stop any one service to watch the rest cope:  docker compose stop workflow
+
+x-service: &service
+  restart: unless-stopped
+  init: true
+  stop_grace_period: 10s
+  depends_on: &infra
+    postgres: { condition: service_healthy }
+    nats: { condition: service_healthy }
+  volumes:
+    - ./infra/keys/jwt-dev-public.pem:/keys/jwt-dev-public.pem:ro
+
+x-env: &env
+  NATS_URL: nats://nats:4222
+  JWT_PUBLIC_KEY_PATH: /keys/jwt-dev-public.pem
+  LOG_LEVEL: info
+
+x-build: &build
+  context: .
+  dockerfile: Dockerfile
+  target: runtime
+
+x-health: &health
+  interval: 5s
+  timeout: 3s
+  retries: 30
+  start_period: 10s
+
+services:
+  # ------------------------------------------------------------------ infrastructure
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      <<: *health
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # pure cache + rate-limit counters: nothing in Redis is a source of truth
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      <<: *health
+
+  nats:
+    image: nats:2.10-alpine
+    restart: unless-stopped
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    volumes:
+      - natsdata:/data
+    ports: ["4222:4222", "8222:8222"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8222/healthz?js-enabled-only=true"]
+      <<: *health
+
+  # ------------------------------------------------------------------ services
+  identity:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: identity } }
+    environment:
+      <<: *env
+      PORT: 4001
+      DATABASE_URL: postgres://identity_svc:identity_pw@postgres:5432/identity
+      JWT_PRIVATE_KEY_PATH: /keys/jwt-dev-private.pem
+    volumes:
+      - ./infra/keys:/keys:ro
+    ports: ["4001:4001"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4001/health/live"]
+      <<: *health
+
+  batch:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: batch } }
+    environment:
+      <<: *env
+      PORT: 4002
+      DATABASE_URL: postgres://batch_svc:batch_pw@postgres:5432/batch
+    ports: ["4002:4002"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4002/health/live"]
+      <<: *health
+
+  workflow:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: workflow } }
+    environment:
+      <<: *env
+      PORT: 4003
+      DATABASE_URL: postgres://workflow_svc:workflow_pw@postgres:5432/workflow
+      SCHEDULER_INTERVAL_MS: 2000
+    ports: ["4003:4003"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4003/health/live"]
+      <<: *health
+
+  certificate:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: certificate } }
+    environment:
+      <<: *env
+      PORT: 4004
+      DATABASE_URL: postgres://certificate_svc:certificate_pw@postgres:5432/certificate
+      PUBLIC_WEB_URL: http://localhost:${WEB_PORT:-8080}
+      CANDIDATE_LINK_SECRET: dev-candidate-link-secret-change-me
+      VERIFY_CODE_SECRET: dev-verify-code-secret-change-me
+      ISSUANCE_LEASE_SECONDS: 10
+      ISSUANCE_CONCURRENCY: 4
+      CHAOS_ENABLED: "true"
+    ports: ["4004:4004"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4004/health/live"]
+      <<: *health
+
+  notification:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: notification } }
+    environment:
+      <<: *env
+      PORT: 4005
+      DATABASE_URL: postgres://notification_svc:notification_pw@postgres:5432/notification
+      WHATSAPP_API_URL: http://mock-providers:4010/whatsapp
+      SMS_API_URL: http://mock-providers:4010/sms
+      NOTIFICATION_CALLBACK_BASE: http://notification:4005
+      PROVIDER_WEBHOOK_SECRET: dev-provider-secret
+      PROVIDER_TIMEOUT_MS: 3000
+      RECEIPT_TIMEOUT_MS: 15000
+      RETRY_BASE_MS: 1000
+    ports: ["4005:4005"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4005/health/live"]
+      <<: *health
+
+  verification-api:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: verification } }
+    # deliberately NOT waiting for the broker: verification must come up and answer without it
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      <<: *env
+      SERVICE_ROLE: api
+      PORT: 4006
+      DATABASE_URL: postgres://verification_svc:verification_pw@postgres:5432/verification
+      REDIS_URL: redis://redis:6379
+      CHAOS_ENABLED: "true"
+    ports: ["4006:4006"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4006/health/live"]
+      <<: *health
+
+  verification-worker:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: verification } }
+    depends_on:
+      <<: *infra
+      redis: { condition: service_healthy }
+    environment:
+      <<: *env
+      SERVICE_ROLE: worker
+      DATABASE_URL: postgres://verification_svc:verification_pw@postgres:5432/verification
+      REDIS_URL: redis://redis:6379
+      WEBHOOK_BASE_BACKOFF_MS: 2000
+      WEBHOOK_MAX_BACKOFF_MS: 15000
+      WEBHOOK_MAX_AGE_MS: 259200000
+
+  activity:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: activity } }
+    environment:
+      <<: *env
+      PORT: 4007
+      DATABASE_URL: postgres://activity_svc:activity_pw@postgres:5432/activity
+    ports: ["4007:4007"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4007/health/live"]
+      <<: *health
+
+  mock-providers:
+    build: { <<: *build, args: { SERVICE: mock-providers } }
+    restart: unless-stopped
+    init: true
+    environment:
+      PORT: 4010
+      PROVIDER_WEBHOOK_SECRET: dev-provider-secret
+    ports: ["4010:4010"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4010/health/live"]
+      <<: *health
+
+  web:
+    build: { context: ., dockerfile: web/Dockerfile }
+    restart: unless-stopped
+    ports: ["${WEB_PORT:-8080}:8080"]
+    depends_on:
+      verification-api: { condition: service_healthy }
+
+  # One-shot demo data loader (idempotent). Re-run with: docker compose run --rm seed
+  seed:
+    build: { context: ., dockerfile: Dockerfile, target: tests }
+    restart: "no"
+    environment:
+      GATEWAY_URL: http://web:8080
+      CERTIFICATE_URL: http://certificate:4004
+      VERIFICATION_URL: http://verification-api:4006
+      MOCKS_URL: http://mock-providers:4010
+    depends_on:
+      web: { condition: service_started }
+      identity: { condition: service_healthy }
+      batch: { condition: service_healthy }
+      workflow: { condition: service_healthy }
+      certificate: { condition: service_healthy }
+      notification: { condition: service_healthy }
+      activity: { condition: service_healthy }
+      mock-providers: { condition: service_healthy }
+
+volumes:
+  pgdata:
+  natsdata:
