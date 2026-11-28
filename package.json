@@ -1,0 +1,30 @@
+{
+  "name": "skillpass",
+  "private": true,
+  "version": "1.0.0",
+  "description": "SkillPass — certificate issuance and verification platform (event-driven microservices)",
+  "workspaces": [
+    "packages/*",
+    "services/*",
+    "web",
+    "tests"
+  ],
+  "scripts": {
+    "build": "npm run build -w packages/common && npm run build --workspaces --if-present",
+    "typecheck": "npm run build -w packages/common && npm run typecheck --workspaces --if-present",
+    "test": "npm run build -w packages/common && npm run test:unit --workspaces --if-present",
+    "test:e2e": "npm run test:e2e -w tests",
+    "demo:seed": "npm run seed -w tests",
+    "up": "docker compose up -d --build",
+    "down": "docker compose down",
+    "reset": "docker compose down -v"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
+  }
+}

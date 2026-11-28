@@ -1,0 +1,10 @@
+node_modules
+dist
+*.log
+.env
+coverage
+web/dist
+
+# assignment brief (not ours to publish)
+*.pdf
+skillpass assignemnt text.txt
